@@ -3,12 +3,12 @@ name = "SigmaOS-array"
 tier = 2
 stability = "scaffold"
 language = "rust"
-description = "array component"
+description = "Array component for SigmaOS"
 upstream = []
 
 [contract]
 provides = ["component"]
-depends_on = []
+depends_on = ["SigmaOS-system"]
 
 [maturity]
 status = "Scaffold"
