@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-array — software RAID (mdadm) inventory.
 //!
 //! Parses /proc/mdstat, /sys/block/md*/ attributes, and

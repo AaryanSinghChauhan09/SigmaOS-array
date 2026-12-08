@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use array::*;
 use std::path::Path;
 
