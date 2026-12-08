@@ -1,242 +1,225 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-array — growable sequence container.
+//! SigmaOS-array — software RAID (mdadm) inventory.
 //!
-//! [`SigmaArray<T>`] is a dynamic array with explicit capacity control,
-//! amortized doubling growth, swap-remove semantics, and instrumentation
-//! counters (pushes, resizes, peak capacity) for cache/alloc observability.
-#![forbid(unsafe_code)]
+//! Parses /proc/mdstat, /sys/block/md*/ attributes, and
+//! `mdadm --detail --scan` output; reports arrays, levels,
+//! member health, resync progress, and degraded states.
 
-use std::fmt;
-
-/// Errors produced by array operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArrayError {
-    /// Index out of bounds for the current length.
-    IndexOutOfBounds { index: usize, len: usize },
-    /// Range start exceeds range end or length.
-    InvalidRange {
-        start: usize,
-        end: usize,
-        len: usize,
-    },
+/// One md array.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MdArray {
+    pub name: String,             // md0
+    pub level: String,            // raid1, raid5...
+    pub members: Vec<String>,     // sdX1 etc (in order)
+    pub member_states: Vec<char>, // 'U' up, '_' down, etc from [UU_]
+    pub resync_pct: Option<f32>,
+    pub resync_direction: Option<String>, // "resync"/"recover"/"reshape"
+    pub blocks: Option<u64>,
+    pub bitmap: Option<String>,
 }
 
-impl fmt::Display for ArrayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IndexOutOfBounds { index, len } => {
-                write!(f, "index {index} out of bounds (len {len})")
+impl MdArray {
+    pub fn total(&self) -> usize {
+        self.members.len()
+    }
+    pub fn up(&self) -> usize {
+        self.member_states.iter().filter(|&&c| c == 'U').count()
+    }
+    pub fn degraded(&self) -> bool {
+        self.up() < self.total()
+    }
+    pub fn active(&self) -> bool {
+        self.resync_pct.is_none()
+    }
+}
+
+/// Parse one mdstat block (the lines after the header).
+/// Handles forms:
+///   md0 : active raid1 nvme0n1p3[0] sda1[1]
+///         488245248 blocks super 1.2 [2/2] [UU]
+///         [====>...............]  resync = 20.0% (97648640/488252928) finish=12.3min
+pub fn parse_mdstat(text: &str) -> Vec<MdArray> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let t = line.trim_end();
+        if !t.starts_with("md") {
+            continue;
+        }
+        // "md0 : active raid1 dev[0] dev2[1]"
+        let Some(colon) = t.find(':') else { continue };
+        let name = t[..colon].trim().to_string();
+        let rest = &t[colon + 1..];
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        // find "active" then level token
+        let mut level = String::new();
+        let mut members = Vec::new();
+        let mut member_states = Vec::new();
+        let mut resync_pct = None;
+        let mut resync_dir = None;
+        let mut blocks = None;
+        let mut i = 0;
+        while i < toks.len() {
+            match toks[i] {
+                "active" => {
+                    // next token is level (raidN or linear)
+                    if i + 1 < toks.len() {
+                        level = toks[i + 1].to_string();
+                        i += 1;
+                    }
+                }
+                "inactive" | "broken" => {
+                    level = toks[i].to_string();
+                }
+                tok if tok.starts_with('[')
+                    && tok.ends_with(']')
+                    && tok.len() >= 3
+                    && tok[1..tok.len() - 1].chars().all(|c| "UU_FS".contains(c)) =>
+                {
+                    member_states = tok[1..tok.len() - 1].chars().collect();
+                }
+                tok if tok.contains('[') && tok.ends_with(']') => {
+                    // member like nvme0n1p3[0] — prefix non-empty, index numeric
+                    let (dev, idx) = tok.split_once('[').unwrap();
+                    let idx = idx.trim_end_matches(']');
+                    if !dev.is_empty() && !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit())
+                    {
+                        members.push(dev.to_string());
+                    }
+                }
+                tok if tok.ends_with('%') && tok.contains('=') => {
+                    // "resync" "=" "20.0%" appears as separate tokens
+                }
+                _ => {}
             }
-            Self::InvalidRange { start, end, len } => {
-                write!(f, "invalid range {start}..{end} (len {len})")
+            i += 1;
+        }
+        // continuation lines: blocks line and resync line
+        while let Some(&next) = lines.peek() {
+            let n = next.trim();
+            if n.is_empty() {
+                lines.next();
+                continue;
             }
-        }
-    }
-}
-
-impl std::error::Error for ArrayError {}
-
-/// Growth/instrumentation statistics.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ArrayStats {
-    /// Total elements ever pushed.
-    pub pushes: u64,
-    /// Number of capacity doublings.
-    pub resizes: u64,
-    /// High-water mark of allocated capacity.
-    pub peak_capacity: usize,
-}
-
-/// A growable array with capacity instrumentation.
-pub struct SigmaArray<T> {
-    buf: Vec<T>,
-    stats: ArrayStats,
-}
-
-impl<T> SigmaArray<T> {
-    /// Empty array.
-    pub fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            stats: ArrayStats::default(),
-        }
-    }
-
-    /// Array with reserved capacity.
-    pub fn with_capacity(cap: usize) -> Self {
-        let mut a = Self::new();
-        a.buf.reserve(cap);
-        a.stats.peak_capacity = a.buf.capacity();
-        a
-    }
-
-    /// Number of elements.
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Whether empty.
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    /// Allocated capacity.
-    pub fn capacity(&self) -> usize {
-        self.buf.capacity()
-    }
-
-    /// Instrumentation counters.
-    pub fn stats(&self) -> ArrayStats {
-        self.stats
-    }
-
-    /// Append an element, growing capacity as needed.
-    pub fn push(&mut self, v: T) {
-        if self.buf.len() == self.buf.capacity() {
-            self.stats.resizes += 1;
-        }
-        self.buf.push(v);
-        self.stats.pushes += 1;
-        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
-    }
-
-    /// Remove and return the last element.
-    pub fn pop(&mut self) -> Option<T> {
-        self.buf.pop()
-    }
-
-    /// Get by index.
-    pub fn get(&self, i: usize) -> Option<&T> {
-        self.buf.get(i)
-    }
-
-    /// Mutable get by index.
-    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
-        self.buf.get_mut(i)
-    }
-
-    /// Set by index; errors when out of bounds.
-    pub fn set(&mut self, i: usize, v: T) -> Result<(), ArrayError> {
-        match self.buf.get_mut(i) {
-            Some(slot) => {
-                *slot = v;
-                Ok(())
+            if n.starts_with("md") {
+                break;
             }
-            None => Err(ArrayError::IndexOutOfBounds {
-                index: i,
-                len: self.buf.len(),
-            }),
+            // "488245248 blocks super 1.2 [2/2] [UU]"
+            if let Some(b) = n.split_whitespace().next() {
+                if b.chars().all(|c| c.is_ascii_digit()) && n.contains("blocks") {
+                    blocks = b.parse().ok();
+                }
+            }
+            if n.contains("blocks super") {
+                // member states bracket at end
+                if let Some(br) = n.rfind('[') {
+                    let inner = &n[br + 1..n.len() - 1];
+                    if !inner.is_empty()
+                        && inner
+                            .chars()
+                            .all(|c| "UU_".contains(c) || c == 'F' || c == 'S')
+                    {
+                        member_states = inner.chars().collect();
+                    }
+                }
+            }
+            // resync line: "[====>....]  resync = 20.0% (...) finish=..."
+            if n.contains("resync")
+                || n.contains("recover")
+                || n.contains("reshape")
+                || n.contains("check")
+            {
+                resync_dir = n
+                    .split_whitespace()
+                    .find(|t| ["resync", "recover", "reshape", "check"].contains(t))
+                    .map(str::to_string);
+                // find "NN.N%"
+                for tok in n.split_whitespace() {
+                    if tok.ends_with('%')
+                        && tok[..tok.len() - 1]
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '.')
+                    {
+                        resync_pct = tok[..tok.len() - 1].parse().ok();
+                    }
+                }
+            }
+            lines.next();
         }
+        out.push(MdArray {
+            name,
+            level,
+            members,
+            member_states,
+            resync_pct,
+            resync_direction: resync_dir,
+            blocks,
+            bitmap: None,
+        });
     }
-
-    /// Insert at index, shifting later elements right.
-    pub fn insert(&mut self, i: usize, v: T) -> Result<(), ArrayError> {
-        if i > self.buf.len() {
-            return Err(ArrayError::IndexOutOfBounds {
-                index: i,
-                len: self.buf.len(),
-            });
-        }
-        self.buf.insert(i, v);
-        self.stats.pushes += 1;
-        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
-        Ok(())
-    }
-
-    /// Remove at index, shifting later elements left.
-    pub fn remove(&mut self, i: usize) -> Result<T, ArrayError> {
-        if i >= self.buf.len() {
-            return Err(ArrayError::IndexOutOfBounds {
-                index: i,
-                len: self.buf.len(),
-            });
-        }
-        Ok(self.buf.remove(i))
-    }
-
-    /// Remove at index without preserving order (O(1) swap-with-last).
-    pub fn swap_remove(&mut self, i: usize) -> Result<T, ArrayError> {
-        if i >= self.buf.len() {
-            return Err(ArrayError::IndexOutOfBounds {
-                index: i,
-                len: self.buf.len(),
-            });
-        }
-        Ok(self.buf.swap_remove(i))
-    }
-
-    /// Drain a range, returning the removed elements.
-    pub fn drain(&mut self, start: usize, end: usize) -> Result<Vec<T>, ArrayError> {
-        if start > end || end > self.buf.len() {
-            return Err(ArrayError::InvalidRange {
-                start,
-                end,
-                len: self.buf.len(),
-            });
-        }
-        Ok(self.buf.drain(start..end).collect())
-    }
-
-    /// Sort in place (requires `T: Ord`).
-    pub fn sort(&mut self)
-    where
-        T: Ord,
-    {
-        self.buf.sort();
-    }
-
-    /// Reverse in place.
-    pub fn reverse(&mut self) {
-        self.buf.reverse();
-    }
-
-    /// Iterate over elements.
-    pub fn iter(&self) -> std::slice::Iter<'_, T> {
-        self.buf.iter()
-    }
-
-    /// Iterate mutably over elements.
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
-        self.buf.iter_mut()
-    }
-
-    /// Clear all elements, retaining capacity.
-    pub fn clear(&mut self) {
-        self.buf.clear();
-    }
-
-    /// Shrink capacity to fit length.
-    pub fn shrink_to_fit(&mut self) {
-        self.buf.shrink_to_fit();
-        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
-    }
+    out
 }
 
-impl<T> Default for SigmaArray<T> {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Parse `mdadm --detail --scan` lines: /dev/md0 : active raid1 ...
+pub fn parse_mdadm_scan(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.contains(": active"))
+        .map(str::to_string)
+        .collect()
 }
 
-impl<T: fmt::Debug> fmt::Debug for SigmaArray<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SigmaArray")
-            .field("len", &self.buf.len())
-            .field("capacity", &self.buf.capacity())
-            .field("stats", &self.stats)
-            .field("items", &self.buf)
-            .finish()
-    }
+/// sysfs helpers.
+pub fn sysfs_level(dev: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/sys/block/{dev}/md/level"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+pub fn sysfs_degraded(dev: &str) -> Option<bool> {
+    std::fs::read_to_string(format!("/sys/block/{dev}/md/degraded"))
+        .ok()
+        .map(|s| s.trim() != "0")
+}
+pub fn sysfs_raid_disks(dev: &str) -> Option<usize> {
+    std::fs::read_to_string(format!("/sys/block/{dev}/md/raid_disks"))
+        .ok()
+        .map(|s| s.trim().parse().unwrap_or(0))
 }
 
-impl<T> FromIterator<T> for SigmaArray<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut a = Self::new();
-        for v in iter {
-            a.push(v);
+/// Findings across arrays.
+pub fn findings(arrays: &[MdArray]) -> Vec<String> {
+    let mut f = Vec::new();
+    for a in arrays {
+        if a.degraded() {
+            f.push(format!(
+                "{} DEGRADED: {}/{} members up ({})",
+                a.name,
+                a.up(),
+                a.total(),
+                a.level
+            ));
         }
-        a
+        if let Some(p) = a.resync_pct {
+            f.push(format!(
+                "{} {} in progress: {:.1}%",
+                a.name,
+                a.resync_direction.as_deref().unwrap_or("sync"),
+                p
+            ));
+        }
+        if a.members.len() < 2
+            && a.level.starts_with("raid")
+            && a.level != "raid0"
+            && a.level != "linear"
+        {
+            f.push(format!(
+                "{} {} has only {} member — no redundancy",
+                a.name,
+                a.level,
+                a.members.len()
+            ));
+        }
     }
+    f
 }
 
 #[cfg(test)]
@@ -244,52 +227,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arrange_act_assert_push_growth() {
-        let mut a = SigmaArray::new();
-        for i in 0..100 {
-            a.push(i);
-        }
-        assert_eq!(a.len(), 100);
-        assert!(a.capacity() >= 100);
-        assert!(a.stats().resizes > 0);
-        assert_eq!(a.stats().pushes, 100);
-        assert_eq!(a.get(99), Some(&99));
+    fn parse_basic() {
+        let t = "Personalities : [raid0] [raid1]\n\nmd0 : active raid1 nvme0n1p3[0] sda1[1]\n      488245248 blocks super 1.2 [2/2] [UU]\n      bitmap: 3/4 pages [12KB], 65536KB chunk\n\nunused devices: <none>\n";
+        let v = parse_mdstat(t);
+        assert_eq!(v.len(), 1);
+        let a = &v[0];
+        assert_eq!(a.name, "md0");
+        assert_eq!(a.level, "raid1");
+        assert_eq!(a.members.len(), 2);
+        assert_eq!(a.member_states, vec!['U', 'U']);
+        assert!(!a.degraded());
+        assert_eq!(a.blocks, Some(488245248));
     }
 
     #[test]
-    fn act_insert_remove_bounds() {
-        let mut a: SigmaArray<i32> = (0..5).collect();
-        a.insert(2, 99).unwrap();
-        assert_eq!(a.get(2), Some(&99));
-        assert_eq!(a.remove(2).unwrap(), 99);
-        assert_eq!(a.len(), 5);
-        assert!(matches!(
-            a.set(10, 1),
-            Err(ArrayError::IndexOutOfBounds { .. })
-        ));
-        assert!(matches!(
-            a.insert(99, 1),
-            Err(ArrayError::IndexOutOfBounds { .. })
-        ));
+    fn parse_resync() {
+        let t = "md1 : active raid5 nvme0n1p4[0] sda2[1] sdb1[2]\n      976490000 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/3] [UUU]\n      [=========>...........]  resync = 40.0% (390596000/976490000) finish=10.0min\n";
+        let v = parse_mdstat(t);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].resync_pct, Some(40.0));
+        assert_eq!(v[0].resync_direction.as_deref(), Some("resync"));
     }
 
     #[test]
-    fn act_swap_remove_and_drain() {
-        let mut a: SigmaArray<i32> = vec![1, 2, 3, 4, 5].into_iter().collect();
-        assert_eq!(a.swap_remove(1).unwrap(), 2);
-        assert_eq!(a.get(1), Some(&5)); // last element swapped into slot
-        let drained = a.drain(0, 2).unwrap();
-        assert_eq!(drained, vec![1, 5]);
-        assert_eq!(a.len(), 2);
-        assert!(a.drain(3, 1).is_err());
+    fn degraded_detected() {
+        let t = "md2 : active raid1 sda1[0]\n      1000 blocks [1/2] [U_]\n";
+        let v = parse_mdstat(t);
+        assert!(v[0].degraded());
+        assert!(findings(&v).iter().any(|f| f.contains("DEGRADED")));
     }
 
     #[test]
-    fn act_sort_reverse() {
-        let mut a: SigmaArray<i32> = vec![5, 3, 8, 1].into_iter().collect();
-        a.sort();
-        assert_eq!(a.iter().copied().collect::<Vec<_>>(), vec![1, 3, 5, 8]);
-        a.reverse();
-        assert_eq!(a.iter().copied().collect::<Vec<_>>(), vec![8, 5, 3, 1]);
+    fn mdadm_scan() {
+        let t = "/dev/md0 : active raid1 nvme0n1p3[0] sda1[1]\n";
+        assert_eq!(parse_mdadm_scan(t).len(), 1);
     }
 }

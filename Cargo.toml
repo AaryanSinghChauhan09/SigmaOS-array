@@ -8,3 +8,7 @@ description = "SigmaOS array component"
 [lib]
 name = "array"
 path = "src/lib.rs"
+
+[[bin]]
+name = "SigmaOS-array"
+path = "src/main.rs"
