@@ -1,178 +1,241 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-array: array component model.
+//! SigmaOS-array — growable sequence container.
 //!
-//! Real implementation: array_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! [`SigmaArray<T>`] is a dynamic array with explicit capacity control,
+//! amortized doubling growth, swap-remove semantics, and instrumentation
+//! counters (pushes, resizes, peak capacity) for cache/alloc observability.
+#![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fmt;
 
+/// Errors produced by array operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArrayItem {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
 pub enum ArrayError {
-    EmptyArrayItemName,
-    DuplicateArrayItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+    /// Index out of bounds for the current length.
+    IndexOutOfBounds { index: usize, len: usize },
+    /// Range start exceeds range end or length.
+    InvalidRange {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
 }
 
 impl fmt::Display for ArrayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyArrayItemName => write!(f, "array_item name must not be empty"),
-            Self::DuplicateArrayItem(id) => write!(f, "duplicate array_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::IndexOutOfBounds { index, len } => {
+                write!(f, "index {index} out of bounds (len {len})")
+            }
+            Self::InvalidRange { start, end, len } => {
+                write!(f, "invalid range {start}..{end} (len {len})")
+            }
         }
     }
 }
 
 impl std::error::Error for ArrayError {}
 
-pub struct Array {
-    pub name: String,
-    array_items: BTreeMap<String, ArrayItem>,
-    events: BTreeMap<String, Event>,
+/// Growth/instrumentation statistics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArrayStats {
+    /// Total elements ever pushed.
+    pub pushes: u64,
+    /// Number of capacity doublings.
+    pub resizes: u64,
+    /// High-water mark of allocated capacity.
+    pub peak_capacity: usize,
 }
 
-impl Array {
-    pub fn new(name: impl Into<String>) -> Self {
+/// A growable array with capacity instrumentation.
+pub struct SigmaArray<T> {
+    buf: Vec<T>,
+    stats: ArrayStats,
+}
+
+impl<T> SigmaArray<T> {
+    /// Empty array.
+    pub fn new() -> Self {
         Self {
-            name: name.into(),
-            array_items: BTreeMap::new(),
-            events: BTreeMap::new(),
+            buf: Vec::new(),
+            stats: ArrayStats::default(),
         }
     }
 
-    pub fn add_array_item(&mut self, item: ArrayItem) -> Result<(), ArrayError> {
-        if item.name.trim().is_empty() {
-            return Err(ArrayError::EmptyArrayItemName);
+    /// Array with reserved capacity.
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut a = Self::new();
+        a.buf.reserve(cap);
+        a.stats.peak_capacity = a.buf.capacity();
+        a
+    }
+
+    /// Number of elements.
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Whether empty.
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Allocated capacity.
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Instrumentation counters.
+    pub fn stats(&self) -> ArrayStats {
+        self.stats
+    }
+
+    /// Append an element, growing capacity as needed.
+    pub fn push(&mut self, v: T) {
+        if self.buf.len() == self.buf.capacity() {
+            self.stats.resizes += 1;
         }
-        let id = item.id.clone();
-        if self.array_items.contains_key(&id) {
-            return Err(ArrayError::DuplicateArrayItem(id.clone()));
-        }
-        self.array_items.insert(id, item);
-        Ok(())
+        self.buf.push(v);
+        self.stats.pushes += 1;
+        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
     }
 
-    pub fn array_item_count(&self) -> usize {
-        self.array_items.len()
+    /// Remove and return the last element.
+    pub fn pop(&mut self) -> Option<T> {
+        self.buf.pop()
     }
 
-    pub fn get_array_item(&self, id: &str) -> Option<&ArrayItem> {
-        self.array_items.get(id)
+    /// Get by index.
+    pub fn get(&self, i: usize) -> Option<&T> {
+        self.buf.get(i)
     }
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), ArrayError> {
-        if event.subject.trim().is_empty() {
-            return Err(ArrayError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
+    /// Mutable get by index.
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.buf.get_mut(i)
     }
 
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn array_items(&self) -> impl Iterator<Item = &ArrayItem> {
-        self.array_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.array_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ArrayError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ArrayError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ArrayError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_array_item(ArrayItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    /// Set by index; errors when out of bounds.
+    pub fn set(&mut self, i: usize, v: T) -> Result<(), ArrayError> {
+        match self.buf.get_mut(i) {
+            Some(slot) => {
+                *slot = v;
+                Ok(())
             }
+            None => Err(ArrayError::IndexOutOfBounds {
+                index: i,
+                len: self.buf.len(),
+            }),
         }
-        Ok(store)
+    }
+
+    /// Insert at index, shifting later elements right.
+    pub fn insert(&mut self, i: usize, v: T) -> Result<(), ArrayError> {
+        if i > self.buf.len() {
+            return Err(ArrayError::IndexOutOfBounds {
+                index: i,
+                len: self.buf.len(),
+            });
+        }
+        self.buf.insert(i, v);
+        self.stats.pushes += 1;
+        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
+        Ok(())
+    }
+
+    /// Remove at index, shifting later elements left.
+    pub fn remove(&mut self, i: usize) -> Result<T, ArrayError> {
+        if i >= self.buf.len() {
+            return Err(ArrayError::IndexOutOfBounds {
+                index: i,
+                len: self.buf.len(),
+            });
+        }
+        Ok(self.buf.remove(i))
+    }
+
+    /// Remove at index without preserving order (O(1) swap-with-last).
+    pub fn swap_remove(&mut self, i: usize) -> Result<T, ArrayError> {
+        if i >= self.buf.len() {
+            return Err(ArrayError::IndexOutOfBounds {
+                index: i,
+                len: self.buf.len(),
+            });
+        }
+        Ok(self.buf.swap_remove(i))
+    }
+
+    /// Drain a range, returning the removed elements.
+    pub fn drain(&mut self, start: usize, end: usize) -> Result<Vec<T>, ArrayError> {
+        if start > end || end > self.buf.len() {
+            return Err(ArrayError::InvalidRange {
+                start,
+                end,
+                len: self.buf.len(),
+            });
+        }
+        Ok(self.buf.drain(start..end).collect())
+    }
+
+    /// Sort in place (requires `T: Ord`).
+    pub fn sort(&mut self)
+    where
+        T: Ord,
+    {
+        self.buf.sort();
+    }
+
+    /// Reverse in place.
+    pub fn reverse(&mut self) {
+        self.buf.reverse();
+    }
+
+    /// Iterate over elements.
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.buf.iter()
+    }
+
+    /// Iterate mutably over elements.
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.buf.iter_mut()
+    }
+
+    /// Clear all elements, retaining capacity.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /// Shrink capacity to fit length.
+    pub fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.stats.peak_capacity = self.stats.peak_capacity.max(self.buf.capacity());
+    }
+}
+
+impl<T> Default for SigmaArray<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for SigmaArray<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigmaArray")
+            .field("len", &self.buf.len())
+            .field("capacity", &self.buf.capacity())
+            .field("stats", &self.stats)
+            .field("items", &self.buf)
+            .finish()
+    }
+}
+
+impl<T> FromIterator<T> for SigmaArray<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut a = Self::new();
+        for v in iter {
+            a.push(v);
+        }
+        a
     }
 }
 
@@ -180,61 +243,53 @@ impl Array {
 mod tests {
     use super::*;
 
-    fn sample_array_item(id: &str, name: &str) -> ArrayItem {
-        ArrayItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn arrange_act_assert_push_growth() {
+        let mut a = SigmaArray::new();
+        for i in 0..100 {
+            a.push(i);
         }
+        assert_eq!(a.len(), 100);
+        assert!(a.capacity() >= 100);
+        assert!(a.stats().resizes > 0);
+        assert_eq!(a.stats().pushes, 100);
+        assert_eq!(a.get(99), Some(&99));
     }
 
     #[test]
-    fn test_create() {
-        let m = Array::new("Array");
-        assert_eq!(m.name, "Array");
-        assert_eq!(m.array_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn act_insert_remove_bounds() {
+        let mut a: SigmaArray<i32> = (0..5).collect();
+        a.insert(2, 99).unwrap();
+        assert_eq!(a.get(2), Some(&99));
+        assert_eq!(a.remove(2).unwrap(), 99);
+        assert_eq!(a.len(), 5);
+        assert!(matches!(
+            a.set(10, 1),
+            Err(ArrayError::IndexOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            a.insert(99, 1),
+            Err(ArrayError::IndexOutOfBounds { .. })
+        ));
     }
 
     #[test]
-    fn test_add_array_item() {
-        let mut m = Array::new("Array");
-        m.add_array_item(sample_array_item("a1", "Alpha")).unwrap();
-        assert_eq!(m.array_item_count(), 1);
-        assert!(m.get_array_item("a1").is_some());
+    fn act_swap_remove_and_drain() {
+        let mut a: SigmaArray<i32> = vec![1, 2, 3, 4, 5].into_iter().collect();
+        assert_eq!(a.swap_remove(1).unwrap(), 2);
+        assert_eq!(a.get(1), Some(&5)); // last element swapped into slot
+        let drained = a.drain(0, 2).unwrap();
+        assert_eq!(drained, vec![1, 5]);
+        assert_eq!(a.len(), 2);
+        assert!(a.drain(3, 1).is_err());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Array::new("Array");
-        assert!(m.add_array_item(sample_array_item("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Array::new("Array");
-        m.add_array_item(sample_array_item("x", "One")).unwrap();
-        assert!(m.add_array_item(sample_array_item("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Array::new("Array");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn act_sort_reverse() {
+        let mut a: SigmaArray<i32> = vec![5, 3, 8, 1].into_iter().collect();
+        a.sort();
+        assert_eq!(a.iter().copied().collect::<Vec<_>>(), vec![1, 3, 5, 8]);
+        a.reverse();
+        assert_eq!(a.iter().copied().collect::<Vec<_>>(), vec![8, 5, 3, 1]);
     }
 }
