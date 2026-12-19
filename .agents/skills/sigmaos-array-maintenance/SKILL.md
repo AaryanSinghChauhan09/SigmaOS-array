@@ -1,6 +1,6 @@
 ---
 name: sigmaos-array-maintenance
-description: Maintain SigmaOS-array (system): Array component for SigmaOS
+description: "Maintain SigmaOS-array (system): Array component for SigmaOS"
 ---
 
 # SigmaOS-array Maintenance & Parity Skill
