@@ -1,6 +1,6 @@
 # SigmaOS-array Component Wiki
 
-Array component for SigmaOS
+software RAID (mdadm) inventory
 
 ## Component contract
 
