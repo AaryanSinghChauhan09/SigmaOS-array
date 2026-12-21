@@ -7,7 +7,7 @@ description = "software RAID (mdadm) inventory"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["SigmaOS-array", "sigmaos-array"]
 depends_on = ["SigmaOS-system"]
 
 [maturity]
