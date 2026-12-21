@@ -3,7 +3,7 @@ name = "SigmaOS-array"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Array component for SigmaOS"
+description = "software RAID (mdadm) inventory"
 upstream = []
 
 [contract]
