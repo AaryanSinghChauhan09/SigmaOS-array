@@ -4,7 +4,7 @@ software RAID (mdadm) inventory
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `SigmaOS-array`, `sigmaos-array`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
