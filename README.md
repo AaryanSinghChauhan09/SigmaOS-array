@@ -1,6 +1,6 @@
 # SigmaOS-array
 
-- **Description:** Array component for SigmaOS
+- **Description:** software RAID (mdadm) inventory
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~305 non-empty LOC
 - **Tests:** `tests/` present
